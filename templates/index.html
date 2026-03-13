@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>DeepfakeLens — AI Image Detector</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;800&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+  :root {
+    --bg:       #080b0f;
+    --surface:  #0e1420;
+    --border:   #1c2a3e;
+    --accent:   #00d4ff;
+    --real:     #00e5a0;
+    --fake:     #ff4455;
+    --medium:   #ffaa00;
+    --text:     #e8edf5;
+    --muted:    #6b7a99;
+    --mono:     'IBM Plex Mono', monospace;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', sans-serif;
+    min-height: 100vh;
+    background-image:
+      linear-gradient(rgba(0,212,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,212,255,0.025) 1px, transparent 1px);
+    background-size: 48px 48px;
+  }
+
+  .wrapper {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 48px 24px 80px;
+  }
+
+  /* ── Header ── */
+  .header { margin-bottom: 48px; }
+  .logo-row { display: flex; align-items: center; gap: 16px; margin-bottom: 10px; }
+  .logo-icon {
+    width: 52px; height: 52px; border-radius: 14px;
+    background: linear-gradient(135deg, #0e2a4a, #00d4ff22);
+    border: 1px solid var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 24px;
+  }
+  .brand { font-family: 'Syne', sans-serif; font-size: 42px; font-weight: 800;
+    background: linear-gradient(90deg, #fff 0%, var(--accent) 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .tagline { font-family: var(--mono); font-size: 11px; color: var(--muted);
+    letter-spacing: 0.18em; text-transform: uppercase; margin-bottom: 12px; }
+  .badge {
+    display: inline-block; font-family: var(--mono); font-size: 11px;
+    color: var(--accent); border: 1px solid var(--accent);
+    padding: 3px 12px; border-radius: 4px; letter-spacing: 0.05em;
+  }
+
+  /* ── Drop Zone ── */
+  .drop-zone {
+    border: 2px dashed var(--border);
+    border-radius: 16px;
+    background: var(--surface);
+    padding: 56px 32px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.2s, background 0.2s;
+    position: relative;
+    margin-bottom: 24px;
+  }
+  .drop-zone.dragover {
+    border-color: var(--accent);
+    background: rgba(0, 212, 255, 0.05);
+  }
+  .drop-zone.has-image { padding: 24px; }
+
+  .drop-icon { font-size: 40px; margin-bottom: 16px; opacity: 0.6; }
+  .drop-title { font-family: 'Syne', sans-serif; font-size: 18px; font-weight: 600;
+    margin-bottom: 8px; }
+  .drop-sub { font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+  .drop-formats { font-family: var(--mono); font-size: 11px; color: var(--muted);
+    letter-spacing: 0.05em; }
+
+  .browse-btn {
+    display: inline-block; background: transparent;
+    border: 1px solid var(--accent); color: var(--accent);
+    font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em;
+    padding: 10px 24px; border-radius: 6px; cursor: pointer;
+    transition: background 0.15s; margin-bottom: 16px;
+  }
+  .browse-btn:hover { background: rgba(0, 212, 255, 0.1); }
+
+  #file-input { display: none; }
+
+  /* ── Preview ── */
+  .preview-img {
+    max-width: 100%; max-height: 280px; border-radius: 10px;
+    object-fit: contain; display: block; margin: 0 auto 16px;
+    border: 1px solid var(--border);
+  }
+  .preview-name { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+
+  /* ── Analyse Button ── */
+  .analyse-btn {
+    width: 100%; padding: 16px;
+    background: var(--accent); color: #000;
+    font-family: 'Syne', sans-serif; font-size: 15px; font-weight: 700;
+    border: none; border-radius: 10px; cursor: pointer;
+    transition: opacity 0.2s, transform 0.1s;
+    letter-spacing: 0.05em;
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+  }
+  .analyse-btn:hover:not(:disabled) { opacity: 0.88; }
+  .analyse-btn:active:not(:disabled) { transform: scale(0.99); }
+  .analyse-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .spinner {
+    width: 16px; height: 16px;
+    border: 2px solid rgba(0,0,0,0.3);
+    border-top-color: #000;
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+    display: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ── Result Card ── */
+  .result-card {
+    margin-top: 28px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+    display: none;
+    animation: slideUp 0.35s ease;
+  }
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(16px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  .result-header {
+    padding: 24px 28px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 18px;
+  }
+  .verdict-icon { font-size: 36px; }
+  .verdict-label {
+    font-family: 'Syne', sans-serif; font-size: 28px; font-weight: 800;
+  }
+  .verdict-label.real { color: var(--real); }
+  .verdict-label.fake { color: var(--fake); }
+
+  .result-body { padding: 24px 28px; }
+
+  .risk-row {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 10px;
+  }
+  .risk-label { font-family: var(--mono); font-size: 11px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.1em; }
+  .risk-value { font-family: var(--mono); font-size: 20px; font-weight: 500; }
+
+  .risk-bar-bg {
+    height: 8px; background: var(--border); border-radius: 4px;
+    overflow: hidden; margin-bottom: 6px;
+  }
+  .risk-bar-fill {
+    height: 100%; border-radius: 4px; width: 0%;
+    transition: width 0.9s cubic-bezier(0.16,1,0.3,1);
+  }
+
+  .risk-pills { display: flex; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
+  .pill {
+    font-family: var(--mono); font-size: 11px; padding: 4px 12px;
+    border-radius: 20px; border: 1px solid;
+  }
+
+  .meta-grid {
+    display: grid; grid-template-columns: 1fr 1fr;
+    gap: 12px; margin-top: 20px;
+  }
+  .meta-item { background: rgba(255,255,255,0.03); border-radius: 8px;
+    padding: 12px 14px; border: 1px solid var(--border); }
+  .meta-key { font-family: var(--mono); font-size: 10px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 4px; }
+  .meta-val { font-family: var(--mono); font-size: 14px; }
+
+  /* ── History ── */
+  .history-section { margin-top: 44px; }
+  .history-title { font-family: var(--mono); font-size: 11px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.12em; margin-bottom: 12px; }
+  .history-list { display: flex; flex-direction: column; gap: 8px; }
+  .history-item {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 14px;
+    display: flex; align-items: center; gap: 12px;
+    cursor: pointer; transition: border-color 0.15s;
+    font-size: 13px;
+  }
+  .history-item:hover { border-color: var(--muted); }
+  .history-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .history-name { flex: 1; font-family: var(--mono); font-size: 12px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .history-verdict { font-family: var(--mono); font-size: 11px; font-weight: 500; }
+
+  /* ── Footer ── */
+  .footer {
+    margin-top: 64px; padding-top: 24px;
+    border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 12px;
+  }
+  .footer-left { font-size: 13px; color: var(--muted); }
+  .footer-left strong { color: var(--text); }
+  .footer-tags { display: flex; gap: 8px; flex-wrap: wrap; }
+  .tag { font-family: var(--mono); font-size: 10px; color: var(--muted);
+    border: 1px solid var(--border); padding: 3px 10px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrapper">
+
+  <!-- Header -->
+  <div class="header">
+    <div class="logo-row">
+      <div class="logo-icon">🔬</div>
+      <div class="brand">DeepfakeLens</div>
+    </div>
+    <div class="tagline">AI-Generated Image Detection System</div>
+    <span class="badge">EfficientNet-B0 · Binary Classification · 2024</span>
+  </div>
+
+  <!-- Drop Zone -->
+  <div class="drop-zone" id="drop-zone">
+    <div id="drop-placeholder">
+      <div class="drop-icon">🖼️</div>
+      <div class="drop-title">Drop your image here</div>
+      <div class="drop-sub">or click to browse from your device</div>
+      <button class="browse-btn" onclick="document.getElementById('file-input').click()">
+        Browse Files
+      </button>
+      <div class="drop-formats">JPG · PNG · WEBP · BMP</div>
+    </div>
+    <div id="drop-preview" style="display:none">
+      <img id="preview-img" class="preview-img" src="" alt="preview"/>
+      <div class="preview-name" id="preview-name"></div>
+    </div>
+    <input type="file" id="file-input" accept="image/*"/>
+  </div>
+
+  <!-- Analyse Button -->
+  <button class="analyse-btn" id="analyse-btn" disabled onclick="analyseImage()">
+    <div class="spinner" id="spinner"></div>
+    <span id="btn-text">→ Analyse Image</span>
+  </button>
+
+  <!-- Result Card -->
+  <div class="result-card" id="result-card">
+    <div class="result-header">
+      <div class="verdict-icon" id="verdict-icon">—</div>
+      <div>
+        <div class="verdict-label" id="verdict-label">—</div>
+        <div style="font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:4px"
+             id="verdict-sub">—</div>
+      </div>
+    </div>
+    <div class="result-body">
+      <div class="risk-row">
+        <span class="risk-label">Fake Probability</span>
+        <span class="risk-value" id="risk-value">—</span>
+      </div>
+      <div class="risk-bar-bg">
+        <div class="risk-bar-fill" id="risk-bar"></div>
+      </div>
+      <div class="risk-pills" id="risk-pills"></div>
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-key">Risk Level</div>
+          <div class="meta-val" id="meta-risk">—</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-key">Confidence</div>
+          <div class="meta-val" id="meta-conf">—</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-key">File</div>
+          <div class="meta-val" id="meta-file" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">—</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-key">Model</div>
+          <div class="meta-val">EfficientNet-B0</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- History -->
+  <div class="history-section" id="history-section" style="display:none">
+    <div class="history-title">Recent Checks</div>
+    <div class="history-list" id="history-list"></div>
+  </div>
+
+  <!-- Footer -->
+  <div class="footer">
+    <div class="footer-left">
+      <strong>DeepfakeLens</strong> · AI Image Detection<br/>
+      EfficientNet-B0 + Transfer Learning pipeline
+    </div>
+    <div class="footer-tags">
+      <span class="tag">EfficientNet</span>
+      <span class="tag">PyTorch</span>
+      <span class="tag">scikit-learn</span>
+      <span class="tag">Python</span>
+    </div>
+  </div>
+
+</div>
+
+<script>
+  let selectedFile = null;
+  let history = [];
+
+  const dropZone    = document.getElementById('drop-zone');
+  const fileInput   = document.getElementById('file-input');
+  const analyseBtn  = document.getElementById('analyse-btn');
+  const placeholder = document.getElementById('drop-placeholder');
+  const previewDiv  = document.getElementById('drop-preview');
+  const previewImg  = document.getElementById('preview-img');
+  const previewName = document.getElementById('preview-name');
+
+  // Drag and drop
+  dropZone.addEventListener('dragover', e => {
+    e.preventDefault(); dropZone.classList.add('dragover');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+  dropZone.addEventListener('drop', e => {
+    e.preventDefault(); dropZone.classList.remove('dragover');
+    const file = e.dataTransfer.files[0];
+    if (file) loadFile(file);
+  });
+  dropZone.addEventListener('click', e => {
+    if (e.target.classList.contains('browse-btn')) return;
+    fileInput.click();
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files[0]) loadFile(fileInput.files[0]);
+  });
+
+  function loadFile(file) {
+    selectedFile = file;
+    const reader = new FileReader();
+    reader.onload = e => {
+      previewImg.src = e.target.result;
+      previewName.textContent = file.name;
+      placeholder.style.display = 'none';
+      previewDiv.style.display  = 'block';
+      dropZone.classList.add('has-image');
+      analyseBtn.disabled = false;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function analyseImage() {
+    if (!selectedFile) return;
+
+    const spinner = document.getElementById('spinner');
+    const btnText = document.getElementById('btn-text');
+    analyseBtn.disabled = true;
+    spinner.style.display = 'block';
+    btnText.textContent = 'Analysing...';
+
+    const formData = new FormData();
+    formData.append('image', selectedFile);
+
+    try {
+      const res  = await fetch('/api/analyse', { method: 'POST', body: formData });
+      const data = await res.json();
+
+      if (data.error) {
+        alert('Error: ' + data.error);
+        return;
+      }
+
+      renderResult(data);
+      addHistory(data);
+
+    } catch (err) {
+      alert('Something went wrong. Is the Flask server running?');
+    } finally {
+      analyseBtn.disabled = false;
+      spinner.style.display = 'none';
+      btnText.textContent = '→ Analyse Image';
+    }
+  }
+
+  function renderResult(data) {
+    const isFake = data.is_fake;
+    const pct    = data.risk_pct;
+    const color  = isFake
+      ? (data.risk_level === 'HIGH' ? 'var(--fake)' : 'var(--medium)')
+      : 'var(--real)';
+
+    document.getElementById('verdict-icon').textContent  = isFake ? '🔴' : '🟢';
+    const vLabel = document.getElementById('verdict-label');
+    vLabel.textContent  = isFake ? 'AI-GENERATED' : 'LIKELY REAL';
+    vLabel.className    = 'verdict-label ' + (isFake ? 'fake' : 'real');
+    document.getElementById('verdict-sub').textContent =
+      isFake ? 'This image shows strong indicators of AI generation.'
+             : 'This image appears to be an authentic photograph.';
+
+    document.getElementById('risk-value').textContent = pct.toFixed(1) + '%';
+    document.getElementById('risk-value').style.color = color;
+
+    const bar = document.getElementById('risk-bar');
+    bar.style.background = color;
+    setTimeout(() => { bar.style.width = pct + '%'; }, 80);
+
+    // Pills
+    const pills = document.getElementById('risk-pills');
+    pills.innerHTML = '';
+    const tags = isFake
+      ? ['AI-Generated', 'GAN Artefacts Detected', data.risk_level + ' Risk']
+      : ['Authentic', 'Natural Patterns', data.risk_level + ' Risk'];
+    tags.forEach(tag => {
+      const p = document.createElement('span');
+      p.className = 'pill';
+      p.textContent = tag;
+      p.style.color  = color;
+      p.style.borderColor = color;
+      pills.appendChild(p);
+    });
+
+    document.getElementById('meta-risk').textContent = data.risk_level;
+    document.getElementById('meta-risk').style.color = color;
+    document.getElementById('meta-conf').textContent = (data.confidence * 100).toFixed(2) + '%';
+    document.getElementById('meta-file').textContent = data.filename;
+
+    const card = document.getElementById('result-card');
+    card.style.display = 'block';
+    card.style.borderColor = color + '66';
+  }
+
+  function addHistory(data) {
+    history.unshift(data);
+    if (history.length > 8) history.pop();
+
+    const section = document.getElementById('history-section');
+    const list    = document.getElementById('history-list');
+    section.style.display = 'block';
+    list.innerHTML = '';
+
+    history.forEach((item, i) => {
+      const color   = item.is_fake ? 'var(--fake)' : 'var(--real)';
+      const verdict = item.is_fake ? 'FAKE' : 'REAL';
+      const el = document.createElement('div');
+      el.className = 'history-item';
+      el.innerHTML = `
+        <div class="history-dot" style="background:${color}"></div>
+        <span class="history-name">${escHtml(item.filename)}</span>
+        <span class="history-verdict" style="color:${color}">${verdict} · ${item.risk_pct.toFixed(1)}%</span>`;
+      el.addEventListener('click', () => renderResult(item));
+      list.appendChild(el);
+    });
+  }
+
+  function escHtml(str) {
+    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+</script>
+</body>
+</html>

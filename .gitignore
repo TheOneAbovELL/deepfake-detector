@@ -1,0 +1,14 @@
+models/*.pth
+models/*.pt
+data/real/
+data/fake/
+reports/figures/
+__pycache__/
+*.pyc
+venv/
+.env
+.DS_Store
+*.egg-info/
+dist/
+build/
+.pytest_cache/
