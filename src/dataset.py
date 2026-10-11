@@ -1,177 +1,144 @@
 """
 dataset.py
 ----------
-Handles demo dataset generation and real CIFAKE dataset loading.
+Dataset discovery, deterministic stratified splitting, and the synthetic demo
+dataset generator.
 
-Demo mode: generates small synthetic images (noise patterns) so
-the pipeline runs immediately with zero setup.
+Expected layout (labels: 0 = REAL, 1 = AI-generated):
+    data/real/   ← real photographs        (CIFAKE: train/REAL + test/REAL)
+    data/fake/   ← AI-generated images     (CIFAKE: train/FAKE + test/FAKE)
 
-CIFAKE mode: loads from data/real and data/fake directories after
-you download and extract the dataset.
+CIFAKE download:
+    https://www.kaggle.com/datasets/birdy654/cifake-real-and-ai-generated-synthetic-images
 
-CIFAKE Download (once you have a Kaggle account):
-    1. Go to: https://www.kaggle.com/datasets/birdy654/cifake-real-and-ai-generated-synthetic-images
-    2. Download and unzip
-    3. Copy REAL images to data/real/
-    4. Copy FAKE images to data/fake/
-    5. Run python main.py  (no other changes needed)
+The synthetic demo dataset (python main.py demo-data) is written to
+data/demo/ and is ONLY meant to smoke-test the pipeline: its "real" images are
+colour gradients and its "fake" images are noise, so a model trained on it is
+useless on real images. Checkpoints trained on it are labelled as such.
 """
 
+import logging
 import os
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
-from torch.utils.data import Dataset, DataLoader, random_split
-import torchvision.transforms as transforms
+from torch.utils.data import Dataset
+
+from src.config import IMAGE_EXTENSIONS
+
+logger = logging.getLogger(__name__)
+
+REAL, FAKE = 0, 1
 
 
-# ── Transforms ────────────────────────────────────────────────────────────────
+def list_images(directory):
+    """Sorted list of image paths in a directory (non-recursive, case-insensitive extensions)."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    with os.scandir(directory) as entries:
+        names = [e.name for e in entries if e.is_file() and e.name.lower().endswith(IMAGE_EXTENSIONS)]
+    return [str(directory / name) for name in sorted(names)]
 
-def get_transforms(mode="train"):
+
+def scan_dataset(real_dir, fake_dir):
+    """Returns a list of (path, label) samples. Raises if either class is empty."""
+    real = list_images(real_dir)
+    fake = list_images(fake_dir)
+    if not real or not fake:
+        raise ValueError(
+            f"Need images in both class folders; found {len(real)} in {real_dir} and "
+            f"{len(fake)} in {fake_dir}.\n"
+            "Download CIFAKE into data/real and data/fake (see README), or smoke-test the "
+            "pipeline with: python main.py demo-data && python main.py train --demo"
+        )
+    return [(p, REAL) for p in real] + [(p, FAKE) for p in fake]
+
+
+def stratified_split(samples, val_frac=0.1, test_frac=0.1, seed=42, max_per_class=None):
     """
-    Training: augmentation (flip, rotate, colour jitter) to prevent overfitting.
-    Validation/Test: only resize + normalise.
-    ImageNet mean/std used because EfficientNet was pretrained on ImageNet.
+    Deterministic per-class shuffle and split, so both classes keep the same
+    proportions in train/val/test. `max_per_class` subsamples each class first
+    (useful on low-memory machines). Returns (train, val, test) sample lists.
     """
-    mean = [0.485, 0.456, 0.406]
-    std  = [0.229, 0.224, 0.225]
+    if not (0 < val_frac < 1 and 0 < test_frac < 1 and val_frac + test_frac < 1):
+        raise ValueError("val_frac and test_frac must be in (0, 1) and sum to less than 1")
 
-    if mode == "train":
-        return transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.RandomRotation(degrees=15),
-            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1),
-            transforms.ToTensor(),
-            transforms.Normalize(mean, std),
-        ])
-    else:
-        return transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean, std),
-        ])
+    rng = np.random.default_rng(seed)
+    train, val, test = [], [], []
+    for label in (REAL, FAKE):
+        items = [s for s in samples if s[1] == label]
+        order = rng.permutation(len(items))
+        if max_per_class is not None:
+            order = order[:max_per_class]
+        items = [items[i] for i in order]
+
+        n_test = max(1, int(round(len(items) * test_frac)))
+        n_val  = max(1, int(round(len(items) * val_frac)))
+        if len(items) - n_test - n_val < 1:
+            raise ValueError(f"Not enough images of class {label} to split ({len(items)})")
+        test.extend(items[:n_test])
+        val.extend(items[n_test:n_test + n_val])
+        train.extend(items[n_test + n_val:])
+    return train, val, test
 
 
-# ── Custom Dataset ─────────────────────────────────────────────────────────────
+def class_counts(samples):
+    labels = [label for _, label in samples]
+    return {"real": labels.count(REAL), "fake": labels.count(FAKE)}
 
-class DeepfakeDataset(Dataset):
-    """
-    Expects:
-        data/real/  ← real photographs
-        data/fake/  ← AI-generated images
 
-    Labels: 0 = REAL, 1 = FAKE
-    """
+class ImageDataset(Dataset):
+    """(path, label) samples → (tensor, label)."""
 
-    def __init__(self, real_dir, fake_dir, transform=None):
+    def __init__(self, samples, transform):
+        self.samples = list(samples)
         self.transform = transform
-        self.samples = []
-
-        for fname in os.listdir(real_dir):
-            if fname.lower().endswith((".jpg", ".jpeg", ".png")):
-                self.samples.append((os.path.join(real_dir, fname), 0))
-
-        for fname in os.listdir(fake_dir):
-            if fname.lower().endswith((".jpg", ".jpeg", ".png")):
-                self.samples.append((os.path.join(fake_dir, fname), 1))
-
-        if not self.samples:
-            raise ValueError(
-                "No images found in data/real or data/fake.\n"
-                "Run: python main.py  — it will generate a demo dataset automatically."
-            )
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
         path, label = self.samples[idx]
-        image = Image.open(path).convert("RGB")
-        if self.transform:
-            image = self.transform(image)
-        return image, label
+        try:
+            with Image.open(path) as image:
+                tensor = self.transform(image)
+        except Exception as exc:
+            raise RuntimeError(f"Could not read training image {path}: {exc}") from exc
+        return tensor, label
 
 
 # ── Demo Dataset Generator ─────────────────────────────────────────────────────
 
-def generate_demo_dataset(real_dir, fake_dir, n_per_class=200):
+def generate_demo_dataset(real_dir, fake_dir, n_per_class=200, seed=42):
     """
-    Generates synthetic demo images so the pipeline runs immediately
-    without downloading CIFAKE.
-
-    Real images  → natural colour gradient patches (simulates photographs)
-    Fake images  → high-frequency noise patterns (simulates GAN artefacts)
-
-    These are deliberately distinguishable so the model trains to ~90%+
-    accuracy on this demo set, proving the pipeline works end-to-end.
-    Replace with CIFAKE for real-world performance.
+    Writes deliberately easy synthetic images for pipeline smoke tests:
+        real → smooth colour gradients, fake → noise with a periodic pattern.
+    Skips generation if enough demo images already exist.
     """
     os.makedirs(real_dir, exist_ok=True)
     os.makedirs(fake_dir, exist_ok=True)
 
-    existing_real = len([f for f in os.listdir(real_dir) if f.endswith(".jpg")])
-    existing_fake = len([f for f in os.listdir(fake_dir) if f.endswith(".jpg")])
-
-    if existing_real >= n_per_class and existing_fake >= n_per_class:
-        print(f"  Demo dataset already exists ({existing_real} real, {existing_fake} fake). Skipping.")
+    if len(list_images(real_dir)) >= n_per_class and len(list_images(fake_dir)) >= n_per_class:
+        logger.info("Demo dataset already present in %s and %s — skipping.", real_dir, fake_dir)
         return
 
-    print(f"  Generating {n_per_class} demo images per class...")
-
-    rng = np.random.default_rng(42)
-
+    rng = np.random.default_rng(seed)
     for i in range(n_per_class):
-        # Real: smooth gradient image — mimics natural photo colour distribution
         base_color = rng.integers(60, 200, size=3)
-        img_array = np.zeros((64, 64, 3), dtype=np.uint8)
+        img = np.zeros((64, 64, 3), dtype=np.int64)
         for c in range(3):
-            gradient = np.linspace(
-                max(0, base_color[c] - 40),
-                min(255, base_color[c] + 40),
-                64
-            )
-            img_array[:, :, c] = np.tile(gradient, (64, 1)) + rng.integers(-10, 10, (64, 64))
-        img_array = np.clip(img_array, 0, 255).astype(np.uint8)
-        Image.fromarray(img_array).save(os.path.join(real_dir, f"real_{i:04d}.jpg"))
+            gradient = np.linspace(max(0, base_color[c] - 40), min(255, base_color[c] + 40), 64)
+            img[:, :, c] = np.tile(gradient, (64, 1)) + rng.integers(-10, 10, (64, 64))
+        Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(
+            os.path.join(real_dir, f"real_{i:04d}.jpg"))
 
-        # Fake: structured noise — mimics GAN checkerboard/frequency artefacts
-        noise = rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
-        # Add a subtle periodic pattern (GAN upsampling artefact signature)
+        noise = rng.integers(0, 255, (64, 64, 3)).astype(np.int64)
         for x in range(0, 64, 4):
             for y in range(0, 64, 4):
-                noise[x:x+2, y:y+2] = np.clip(noise[x:x+2, y:y+2] + 60, 0, 255)
-        Image.fromarray(noise).save(os.path.join(fake_dir, f"fake_{i:04d}.jpg"))
+                noise[x:x + 2, y:y + 2] += 60
+        Image.fromarray(np.clip(noise, 0, 255).astype(np.uint8)).save(
+            os.path.join(fake_dir, f"fake_{i:04d}.jpg"))
 
-    print(f"  Done. {n_per_class} real + {n_per_class} fake images generated.")
-
-
-# ── DataLoader factory ─────────────────────────────────────────────────────────
-
-def get_dataloaders(real_dir, fake_dir, batch_size=32, val_split=0.2, test_split=0.1):
-    """
-    Loads dataset, splits into train/val/test, returns DataLoaders.
-    Stratified split is approximated by shuffling before splitting.
-    """
-    full_dataset = DeepfakeDataset(real_dir, fake_dir, transform=None)
-
-    n = len(full_dataset)
-    n_test = int(n * test_split)
-    n_val  = int(n * val_split)
-    n_train = n - n_val - n_test
-
-    train_set, val_set, test_set = random_split(
-        full_dataset, [n_train, n_val, n_test],
-        generator=__import__('torch').Generator().manual_seed(42)
-    )
-
-    # Apply transforms per split
-    train_set.dataset = DeepfakeDataset(real_dir, fake_dir, transform=get_transforms("train"))
-    val_set.dataset   = DeepfakeDataset(real_dir, fake_dir, transform=get_transforms("val"))
-    test_set.dataset  = DeepfakeDataset(real_dir, fake_dir, transform=get_transforms("test"))
-
-    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True,  num_workers=0)
-    val_loader   = DataLoader(val_set,   batch_size=batch_size, shuffle=False, num_workers=0)
-    test_loader  = DataLoader(test_set,  batch_size=batch_size, shuffle=False, num_workers=0)
-
-    print(f"  Dataset split: {n_train} train | {n_val} val | {n_test} test")
-    return train_loader, val_loader, test_loader, n
+    logger.info("Generated %d real + %d fake demo images.", n_per_class, n_per_class)

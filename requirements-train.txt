@@ -1,0 +1,6 @@
+# Training, evaluation and plotting (python main.py train / evaluate).
+-r requirements.txt
+scikit-learn>=1.3,<2
+matplotlib>=3.7,<4
+seaborn>=0.13,<1
+tqdm>=4.60,<5

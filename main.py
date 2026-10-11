@@ -1,101 +1,160 @@
 """
 main.py
 -------
-Full pipeline:
-  1. Generate demo dataset (or load CIFAKE if available)
-  2. Build DataLoaders
-  3. Build EfficientNet-B0 model
-  4. Two-phase training (warm-up + fine-tune)
-  5. Evaluate on test set
-  6. Generate visualisations
-  7. Save trained model
+Command-line interface for the DeepfakeLens training pipeline.
 
-Run:
-    python main.py
+    python main.py train                    # train on data/real + data/fake
+    python main.py train --max-per-class 20000 --dataset-name CIFAKE
+    python main.py evaluate                 # re-evaluate the saved model on its test split
+    python main.py predict photo.jpg ...    # score images from the command line
+    python main.py demo-data                # synthetic smoke-test dataset in data/demo/
+    python main.py train --demo             # smoke-test the pipeline on data/demo/
 
-After this, run:
-    python app.py
-to launch the web interface.
+After training:  python app.py  →  http://127.0.0.1:5000
 """
 
-import os
-import torch
+import argparse
+import json
+import logging
+import sys
+from dataclasses import fields
+from pathlib import Path
 
-from src.dataset   import generate_demo_dataset, get_dataloaders
-from src.model     import get_model
-from src.train     import train_model
-from src.evaluate  import evaluate_model, print_report
-from src.visualize import plot_all
+from src.config import DEFAULT_MODEL_PATH, DEMO_DIR, FAKE_DIR, REAL_DIR
 
-REAL_DIR    = os.path.join("data", "real")
-FAKE_DIR    = os.path.join("data", "fake")
-MODEL_PATH  = os.path.join("models", "deepfake_detector.pth")
-BATCH_SIZE  = 32
-DEMO_IMAGES = 300   # per class — fast training demo
+DEMO_DATASET_NAME = "synthetic-demo"
 
 
-def main():
-    print("=" * 56)
-    print("  DeepfakeLens — Training Pipeline")
-    print("=" * 56)
+def cmd_train(args):
+    from src.train import TrainConfig, run_training
 
-    # ── Step 1: Dataset ───────────────────────────────────────────
-    real_count = len([f for f in os.listdir(REAL_DIR) if f.endswith((".jpg", ".png"))]) \
-        if os.path.exists(REAL_DIR) else 0
-    fake_count = len([f for f in os.listdir(FAKE_DIR) if f.endswith((".jpg", ".png"))]) \
-        if os.path.exists(FAKE_DIR) else 0
+    overrides = {f.name: getattr(args, f.name) for f in fields(TrainConfig)
+                 if getattr(args, f.name, None) is not None}
+    config = TrainConfig(**overrides)
 
-    if real_count < 50 or fake_count < 50:
-        print("\n[1/7] Generating demo dataset...")
-        print("      (Replace with CIFAKE for production performance)")
-        generate_demo_dataset(REAL_DIR, FAKE_DIR, n_per_class=DEMO_IMAGES)
+    if args.demo:
+        from src.dataset import generate_demo_dataset
+        real_dir, fake_dir = DEMO_DIR / "real", DEMO_DIR / "fake"
+        generate_demo_dataset(real_dir, fake_dir, n_per_class=300)
+        dataset_name = DEMO_DATASET_NAME
+        logging.warning("Training on the SYNTHETIC demo dataset. The resulting model only "
+                        "demonstrates the pipeline and is useless on real images.")
     else:
-        print(f"\n[1/7] Dataset found: {real_count} real, {fake_count} fake images.")
+        real_dir, fake_dir = Path(args.real_dir), Path(args.fake_dir)
+        dataset_name = args.dataset_name
 
-    # ── Step 2: DataLoaders ───────────────────────────────────────
-    print("\n[2/7] Building DataLoaders...")
-    train_loader, val_loader, test_loader, n_total = get_dataloaders(
-        REAL_DIR, FAKE_DIR, batch_size=BATCH_SIZE
-    )
+    metrics, _ = run_training(config, real_dir, fake_dir, Path(args.model_path), dataset_name,
+                              make_plots=not args.no_plots)
+    print(f"\nTest accuracy {metrics['accuracy']:.2%} | ROC-AUC {metrics['roc_auc'] or float('nan'):.4f}")
+    print("Next: python app.py  →  http://127.0.0.1:5000")
 
-    # ── Step 3: Model ─────────────────────────────────────────────
-    print("\n[3/7] Building EfficientNet-B0 model...")
-    model, device = get_model(freeze_backbone=True)
 
-    # ── Step 4: Train ─────────────────────────────────────────────
-    print("\n[4/7] Training (two-phase fine-tuning)...")
-    model, history = train_model(
-        model, train_loader, val_loader, device,
-        warmup_epochs=3,
-        finetune_epochs=15,
-        warmup_lr=1e-3,
-        finetune_lr=1e-4,
-        patience=5
-    )
+def cmd_evaluate(args):
+    from torch.utils.data import DataLoader
 
-    # ── Step 5: Evaluate ──────────────────────────────────────────
-    print("\n[5/7] Evaluating on test set...")
-    metrics = evaluate_model(model, test_loader, device)
-    print_report(metrics)
+    from src.dataset import ImageDataset, scan_dataset, stratified_split
+    from src.evaluate import evaluate_model, format_report
+    from src.predict import Predictor
 
-    # ── Step 6: Visualise ─────────────────────────────────────────
-    print("\n[6/7] Generating visualisations...")
-    plot_all(history, metrics)
+    predictor = Predictor(Path(args.model_path))
+    meta = predictor.meta
+    split_meta = (meta.get("dataset") or {})
+    train_cfg = (meta.get("training") or {}).get("config") or {}
+    if not train_cfg:
+        sys.exit("This checkpoint has no recorded split; cannot reproduce its test set.")
 
-    # ── Step 7: Save model ────────────────────────────────────────
-    print("\n[7/7] Saving model...")
-    os.makedirs("models", exist_ok=True)
-    torch.save(model.state_dict(), MODEL_PATH)
-    size_mb = os.path.getsize(MODEL_PATH) / (1024 * 1024)
-    print(f"  Model saved to {MODEL_PATH} ({size_mb:.1f} MB)")
+    real_dir, fake_dir = Path(args.real_dir), Path(args.fake_dir)
+    if split_meta.get("name") == DEMO_DATASET_NAME:
+        real_dir, fake_dir = DEMO_DIR / "real", DEMO_DIR / "fake"
+    _, _, test = stratified_split(scan_dataset(real_dir, fake_dir), train_cfg["val_frac"],
+                                  train_cfg["test_frac"], train_cfg["seed"], train_cfg["max_per_class"])
+    loader = DataLoader(ImageDataset(test, predictor.transform), batch_size=64)
+    print(format_report(evaluate_model(predictor.model, loader, predictor.device, predictor.threshold)))
 
-    print("\n" + "=" * 56)
-    print("  Training complete!")
-    print(f"  Accuracy : {metrics['accuracy']:.1%}")
-    print(f"  F1-Score : {metrics['f1']:.4f}")
-    print(f"  ROC-AUC  : {metrics['roc_auc']:.4f}")
-    print("=" * 56)
-    print("\n  Next: python app.py  →  http://localhost:5000")
+
+def cmd_predict(args):
+    from src.predict import Predictor
+
+    predictor = Predictor(Path(args.model_path))
+    if predictor.info["is_demo_model"]:
+        print("WARNING: this model was trained on the synthetic demo dataset; results are meaningless.",
+              file=sys.stderr)
+    failures = 0
+    for path in args.images:
+        try:
+            result = predictor.predict(path)
+        except Exception as exc:  # report and continue with the remaining files
+            failures += 1
+            print(f"{path}: ERROR {exc}", file=sys.stderr)
+            continue
+        if args.json:
+            print(json.dumps({"file": path, **result}))
+        else:
+            print(f"{path}: {result['label']:<13} score {result['probability_ai']:.3f}  "
+                  f"(risk {result['risk_level']})")
+    sys.exit(1 if failures else 0)
+
+
+def cmd_demo_data(args):
+    from src.dataset import generate_demo_dataset
+    generate_demo_dataset(DEMO_DIR / "real", DEMO_DIR / "fake", n_per_class=args.n_per_class)
+    print(f"Demo dataset ready in {DEMO_DIR}. Smoke-test with: python main.py train --demo")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="DeepfakeLens — AI-generated image detector")
+    parser.add_argument("--model-path", default=str(DEFAULT_MODEL_PATH))
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    data_args = argparse.ArgumentParser(add_help=False)
+    data_args.add_argument("--real-dir", default=str(REAL_DIR))
+    data_args.add_argument("--fake-dir", default=str(FAKE_DIR))
+
+    t = sub.add_parser("train", parents=[data_args], help="train and evaluate a model")
+    t.add_argument("--dataset-name", default="custom",
+                   help="provenance label stored in the model card, e.g. CIFAKE")
+    t.add_argument("--demo", action="store_true", help="train on the synthetic demo dataset")
+    t.add_argument("--input-size", type=int, help="network input resolution (default 128)")
+    t.add_argument("--source-size", type=int, help="native dataset resolution (default 32 = CIFAKE)")
+    t.add_argument("--trainable-blocks", type=int, help="feature blocks to fine-tune (default 2)")
+    t.add_argument("--warmup-epochs", type=int)
+    t.add_argument("--finetune-epochs", type=int)
+    t.add_argument("--warmup-lr", type=float)
+    t.add_argument("--finetune-lr", type=float)
+    t.add_argument("--patience", type=int)
+    t.add_argument("--batch-size", type=int)
+    t.add_argument("--extract-batch-size", type=int)
+    t.add_argument("--max-per-class", type=int, help="subsample each class (limits memory/time)")
+    t.add_argument("--seed", type=int)
+    t.add_argument("--num-workers", type=int, help="DataLoader worker processes (default 0)")
+    t.add_argument("--threads", type=int, help="PyTorch CPU threads")
+    t.add_argument("--no-plots", action="store_true")
+    t.set_defaults(func=cmd_train)
+
+    e = sub.add_parser("evaluate", parents=[data_args], help="re-evaluate the saved model on its test split")
+    e.set_defaults(func=cmd_evaluate)
+
+    p = sub.add_parser("predict", help="score one or more image files")
+    p.add_argument("images", nargs="+")
+    p.add_argument("--json", action="store_true", help="one JSON object per line")
+    p.set_defaults(func=cmd_predict)
+
+    d = sub.add_parser("demo-data", help="generate the synthetic smoke-test dataset")
+    d.add_argument("--n-per-class", type=int, default=300)
+    d.set_defaults(func=cmd_demo_data)
+    return parser
+
+
+def main(argv=None):
+    # Windows consoles/pipes default to cp1252, which cannot encode the report's box characters.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    args.func(args)
 
 
 if __name__ == "__main__":

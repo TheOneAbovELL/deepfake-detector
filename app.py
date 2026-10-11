@@ -1,82 +1,42 @@
 """
 app.py
 ------
-Flask web application for DeepfakeLens.
+Runs the DeepfakeLens web app.
 
-Endpoints:
-    GET  /              → Serves the drag-and-drop UI
-    POST /api/analyse   → Accepts image upload, returns JSON verdict
+    python app.py                      # http://127.0.0.1:5000 (waitress)
+    python app.py --host 0.0.0.0       # listen on all interfaces (containers)
+    python app.py --dev                # Flask development server
 
-Run:
-    python app.py
-    Open: http://localhost:5000
+Configuration is read from environment variables (see .env.example).
 """
 
+import argparse
+import logging
 import os
-import io
-import base64
-from flask import Flask, request, jsonify, render_template
-from PIL import Image
 
-from src.predict import load_model, predict_image
-
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16MB max upload
-
-ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "bmp"}
+from src.web import create_app
 
 
-def allowed_file(filename):
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+def main():
+    parser = argparse.ArgumentParser(description="DeepfakeLens web server")
+    parser.add_argument("--host", default=os.environ.get("DFL_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", os.environ.get("DFL_PORT", 5000))))
+    parser.add_argument("--threads", type=int, default=int(os.environ.get("DFL_SERVER_THREADS", 4)),
+                        help="waitress worker threads (concurrent requests)")
+    parser.add_argument("--dev", action="store_true", help="use the Flask development server")
+    args = parser.parse_args()
 
+    logging.basicConfig(level=os.environ.get("DFL_LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    app = create_app()
 
-@app.route("/")
-def index():
-    return render_template("index.html")
-
-
-@app.route("/api/analyse", methods=["POST"])
-def analyse():
-    """
-    Accepts:
-        multipart/form-data with field 'image'
-    Returns:
-        JSON with verdict, confidence, risk level
-    """
-    if "image" not in request.files:
-        return jsonify({"error": "No image provided"}), 400
-
-    file = request.files["image"]
-
-    if file.filename == "":
-        return jsonify({"error": "No file selected"}), 400
-
-    if not allowed_file(file.filename):
-        return jsonify({"error": "Unsupported file type. Use JPG, PNG, or WEBP."}), 400
-
-    try:
-        img_bytes = file.read()
-        image     = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        result    = predict_image(image)
-
-        # Return a thumbnail preview as base64 for the UI
-        thumb = image.copy()
-        thumb.thumbnail((300, 300))
-        buf = io.BytesIO()
-        thumb.save(buf, format="JPEG", quality=85)
-        preview_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-
-        result["preview"] = f"data:image/jpeg;base64,{preview_b64}"
-        result["filename"] = file.filename
-
-        return jsonify(result)
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    if args.dev:
+        app.run(host=args.host, port=args.port, debug=False)
+    else:
+        from waitress import serve
+        logging.getLogger("deepfakelens.web").info("Serving on http://%s:%d", args.host, args.port)
+        serve(app, host=args.host, port=args.port, threads=args.threads)
 
 
 if __name__ == "__main__":
-    print("Loading model...")
-    load_model()
-    print("Starting DeepfakeLens at http://localhost:5000")
-    app.run(debug=False, port=5000)
+    main()

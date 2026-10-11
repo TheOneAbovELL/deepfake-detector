@@ -2,90 +2,135 @@
 predict.py
 ----------
 Single-image inference for the web app and CLI.
-Loads model once, re-uses for all subsequent calls.
+
+A Predictor loads a checkpoint once and reuses it. Preprocessing settings
+(input size, native dataset resolution, normalisation) come from the
+checkpoint, so inference always matches how the model was trained.
+
+Verdicts use a three-way decision with an explicit uncertainty band around
+the threshold rather than forcing every score into REAL/FAKE:
+
+    score >= threshold + margin  → "ai_generated"  (risk HIGH)
+    score <= threshold - margin  → "real"          (risk LOW)
+    otherwise                    → "inconclusive"  (risk MEDIUM)
+
+The score is the model's sigmoid output for "AI-generated". It is a model
+score, not a guarantee: see the model card (Predictor.info) for test metrics
+and the data it was trained on.
 """
 
+import threading
+import time
+
 import torch
-import torchvision.transforms as transforms
-from PIL import Image
-import os
 
-from src.model import DeepfakeDetector
+from src.config import DEFAULT_MODEL_PATH
+from src.model import load_checkpoint
+from src.preprocessing import build_transform, model_view, to_rgb
 
-MODEL_PATH = os.path.join("models", "deepfake_detector.pth")
+VERDICT_AI = "ai_generated"
+VERDICT_REAL = "real"
+VERDICT_INCONCLUSIVE = "inconclusive"
 
-# Module-level cache — loaded once, reused per request
-_model  = None
-_device = None
-
-TRANSFORM = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406],
-                         [0.229, 0.224, 0.225]),
-])
+LABELS = {VERDICT_AI: "AI-GENERATED", VERDICT_REAL: "REAL", VERDICT_INCONCLUSIVE: "INCONCLUSIVE"}
+RISK = {VERDICT_AI: "HIGH", VERDICT_REAL: "LOW", VERDICT_INCONCLUSIVE: "MEDIUM"}
 
 
-def load_model():
-    """Loads model from disk into memory. Called once at app startup."""
-    global _model, _device
-    if _model is not None:
-        return _model, _device
+def classify_score(prob_ai, threshold=0.5, margin=0.15):
+    """Maps a score in [0, 1] to a verdict string."""
+    if not 0.0 <= prob_ai <= 1.0:
+        raise ValueError(f"score must be within [0, 1], got {prob_ai}")
+    if prob_ai >= threshold + margin:
+        return VERDICT_AI
+    if prob_ai <= threshold - margin:
+        return VERDICT_REAL
+    return VERDICT_INCONCLUSIVE
 
-    _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    _model  = DeepfakeDetector(freeze_backbone=False)
 
-    if not os.path.exists(MODEL_PATH):
-        raise FileNotFoundError(
-            f"No trained model found at {MODEL_PATH}.\n"
-            "Run: python main.py  to train first."
-        )
+class Predictor:
+    def __init__(self, model_path=DEFAULT_MODEL_PATH, device=None):
+        self.model_path = model_path
+        self.model, self.meta = load_checkpoint(model_path, device)
+        self.device = next(self.model.parameters()).device
+        self.transform = build_transform(self.meta["input_size"], self.meta["source_size"],
+                                         self.meta["mean"], self.meta["std"])
+        self.threshold = float(self.meta["threshold"])
+        self.margin = float(self.meta["uncertainty_margin"])
 
-    _model.load_state_dict(torch.load(MODEL_PATH, map_location=_device))
-    _model.to(_device)
-    _model.eval()
-    print(f"  Model loaded from {MODEL_PATH} on {_device}")
-    return _model, _device
+    @property
+    def info(self):
+        """Public model card: provenance, preprocessing and held-out metrics."""
+        dataset = self.meta.get("dataset") or {}
+        return {
+            "arch": self.meta["arch"],
+            "input_size": self.meta["input_size"],
+            "source_size": self.meta["source_size"],
+            "threshold": self.threshold,
+            "uncertainty_band": [round(self.threshold - self.margin, 4), round(self.threshold + self.margin, 4)],
+            "dataset": dataset,
+            "is_demo_model": dataset.get("name") == "synthetic-demo",
+            "metrics": self.meta.get("metrics"),
+            "saved_at": self.meta.get("saved_at"),
+        }
+
+    @torch.inference_mode()
+    def predict(self, image):
+        """
+        image: a PIL Image or a file path.
+        Returns a JSON-serialisable dict:
+        {
+            'verdict':        'ai_generated' | 'real' | 'inconclusive',
+            'label':          'AI-GENERATED' | 'REAL' | 'INCONCLUSIVE',
+            'probability_ai': float in [0, 1],
+            'risk_level':     'HIGH' | 'LOW' | 'MEDIUM',
+            'risk_pct':       probability_ai * 100 (1 decimal),
+            'is_fake':        probability_ai >= threshold (binary decision),
+            'threshold':      float,
+            'uncertainty_band': [low, high],
+            'inference_ms':   float,
+        }
+        """
+        if isinstance(image, str | bytes) or hasattr(image, "__fspath__"):
+            from PIL import Image
+            with Image.open(image) as img:
+                return self.predict(to_rgb(img))
+
+        t0 = time.perf_counter()
+        tensor = self.transform(image).unsqueeze(0).to(self.device)
+        prob_ai = float(torch.sigmoid(self.model(tensor)).item())
+        verdict = classify_score(prob_ai, self.threshold, self.margin)
+        return {
+            "verdict": verdict,
+            "label": LABELS[verdict],
+            "probability_ai": round(prob_ai, 4),
+            "risk_level": RISK[verdict],
+            "risk_pct": round(prob_ai * 100, 1),
+            "is_fake": prob_ai >= self.threshold,
+            "threshold": self.threshold,
+            "uncertainty_band": [round(self.threshold - self.margin, 4), round(self.threshold + self.margin, 4)],
+            "inference_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    def model_view(self, image):
+        """The low-resolution image the classifier actually judged."""
+        return model_view(image, self.meta["source_size"])
+
+
+# ── Module-level convenience API (kept for scripts using the old interface) ──
+
+_predictor = None
+_lock = threading.Lock()
+
+
+def load_model(model_path=DEFAULT_MODEL_PATH):
+    """Loads (once) and returns the default Predictor."""
+    global _predictor
+    with _lock:
+        if _predictor is None:
+            _predictor = Predictor(model_path)
+    return _predictor
 
 
 def predict_image(image_input):
-    """
-    Accepts a PIL Image or a file path string.
-    Returns a dict:
-    {
-        'label':      'REAL' | 'FAKE',
-        'is_fake':    bool,
-        'confidence': float (0.0 - 1.0),   # P(fake)
-        'risk_level': 'LOW' | 'MEDIUM' | 'HIGH',
-        'risk_pct':   float (0 - 100),
-    }
-    """
-    model, device = load_model()
-
-    if isinstance(image_input, str):
-        image = Image.open(image_input).convert("RGB")
-    else:
-        image = image_input.convert("RGB")
-
-    tensor = TRANSFORM(image).unsqueeze(0).to(device)
-
-    with torch.no_grad():
-        prob_fake = torch.sigmoid(model(tensor)).item()
-
-    is_fake = prob_fake >= 0.5
-    label   = "FAKE" if is_fake else "REAL"
-
-    if prob_fake < 0.35:
-        risk_level = "LOW"
-    elif prob_fake < 0.65:
-        risk_level = "MEDIUM"
-    else:
-        risk_level = "HIGH"
-
-    return {
-        "label":      label,
-        "is_fake":    is_fake,
-        "confidence": round(prob_fake, 4),
-        "risk_level": risk_level,
-        "risk_pct":   round(prob_fake * 100, 1),
-    }
+    """Predicts a PIL Image or file path with the default model."""
+    return load_model().predict(image_input)

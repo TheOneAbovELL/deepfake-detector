@@ -1,8 +1,11 @@
 models/*.pth
 models/*.pt
+models/*.tmp
 data/real/
 data/fake/
+data/demo/
 reports/figures/
+reports/metrics.json
 __pycache__/
 *.pyc
 venv/
@@ -12,3 +15,4 @@ venv/
 dist/
 build/
 .pytest_cache/
+.ruff_cache/

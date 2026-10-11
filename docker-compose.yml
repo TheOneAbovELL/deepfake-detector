@@ -1,0 +1,17 @@
+services:
+  web:
+    build: .
+    image: deepfakelens:latest
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      DFL_MAX_UPLOAD_MB: "10"
+      DFL_SERVER_THREADS: "4"
+    volumes:
+      - ./models:/app/models:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
